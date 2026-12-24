@@ -25,31 +25,18 @@ make clean      # очистка бинарника и объектных фай
 
 ---
 
-## Архитектура и потоки
+## Общая схема работы
 
-Все сетевые операции выполняются в неблокирующем режиме через `poll()`, поэтому прокси обслуживает значительно больше одновременных соединений, чем число потоков `-t`.
+flowchart LR
+    C["Клиенты"] -->|"TCP"| M["main.c<br/>accept + сигнал остановки"]
+    M -->|"очередь (иначе 503)"| CP["client_pool.c<br/>потоки клиентов (poll)"]
+    CP -->|"поиск / чтение"| K["cache.c<br/>кэш: 1024 бакета + чанки 64 КБ"]
+    CP -->|"промах / без кэша"| UP["upstream.c<br/>DNS + потоки серверов (poll)"]
+    UP <-->|"HTTP/1.0"| S["Серверы"]
+    UP -->|"запись ответа"| K
+    K -->|"wake_pipe: есть данные"| CP
+    GC["cache.c: GC-поток<br/>TTL, рост, LRU"] --- K
 
-```mermaid
-flowchart TB
-    C["Клиенты (TCP)"] -->|"accept()"| M["main.c<br/>poll(listen_fd, shutdown_pipe)"]
-    SIG["signal_watcher_thread<br/>sigwait(SIGINT, SIGTERM)"] -->|"1 байт"| M
-    M -->|"кольцевая очередь (backlog)"| CP["ClientPool (-t потоков)<br/>poll(wake_pipe, client_fd...)"]
-    M -.->|"переполнение"| E503["503 Service Unavailable"]
-
-    CP -->|"GET без Range"| K["Cache (1024 бакета, FNV-1a)<br/>чанки 64 КБ + курсоры"]
-    CP -->|"PUT/POST/DELETE или Range"| KP["Приватный поток<br/>(не кэшируется)"]
-    K -->|"MISS"| UPQ{"IP-адрес?"}
-    KP --> UPQ
-
-    UPQ -->|"Нет (домен)"| DNS["DNS-пул (2..4 потока)<br/>очередь 512, getaddrinfo()"]
-    UPQ -->|"Да (inet_pton)"| UP["UpstreamPool (-t потоков)<br/>poll(wake_pipe, upstream_fd...)"]
-    DNS -->|"до 8 адресов"| UP
-
-    UP -->|"HTTP/1.0, Connection: close"| S["Целевые серверы"]
-    UP -->|"чанки + wake_client_cb"| K
-    UP -.->|"backpressure / abort"| K
-    GC["cache_gc_thread<br/>TTL, рост x2, LRU"] --- K
-```
 
 ### Роли модулей
 
@@ -68,50 +55,42 @@ flowchart TB
 
 Ключ кэша имеет вид `http://<host_lower>:<port><path?query>` (фрагмент `#...` отбрасывается, query string сохраняется). Кэшируются только ответы `200 OK` на `GET` без заголовка `Range`.
 
-```mermaid
 sequenceDiagram
-    participant C1 as Клиент 1
-    participant C2 as Клиент 2
-    participant CP as ClientWorker
-    participant K as CacheEntry
-    participant UP as ServerWorker
+    participant C as Клиент
+    participant CP as client_pool.c
+    participant K as cache.c
+    participant UP as upstream.c
     participant S as Сервер
 
-    C1->>CP: GET URL
-    CP->>K: cache_get_or_create() → MISS
-    CP->>UP: upstream_pool_submit()
-    C2->>CP: GET URL (параллельно)
-    CP->>K: cache_get_or_create() → HIT (in-flight)
-
-    UP->>S: GET (HTTP/1.0, Connection: close)
-    S-->>UP: 200 OK + заголовки
-    UP->>K: cache_entry_configure_response()
-    K-->>CP: wake_client_cb
-    CP-->>C1: заголовки
-    CP-->>C2: заголовки
-
-    loop тело (чанки по 64 КБ)
-        S-->>UP: байты (вкл. chunked decode)
-        UP->>K: cache_entry_append()
-        K-->>CP: wake_client_cb
-        CP-->>C1: send() + advance курсора
-        CP-->>C2: send() + advance курсора
+    C->>CP: GET URL
+    CP->>K: найти или создать запись
+    alt нет в кэше или истёк TTL
+        CP->>UP: загрузить URL
+        UP->>S: DNS → connect → GET HTTP/1.0
+        S-->>UP: статус + заголовки
+        UP->>K: сохранить заголовки (разбудить)
     end
+    K-->>CP: заголовки готовы
+    CP-->>C: заголовки ответа
+    loop по мере загрузки
+        S-->>UP: порция данных
+        UP->>K: дописать в кэш (разбудить)
+        K-->>CP: новые байты
+        CP-->>C: отправить сразу
+    end
+    UP->>K: готово (старт TTL)
 
-    UP->>K: cache_entry_finish() (запуск TTL)
-```
 
 ### Жизненный цикл записи `CacheEntry`
 
-```mermaid
 stateDiagram-v2
-    [*] --> LOADING: cache_get_or_create / private
-    LOADING --> LOADING: headers_ready=1, append() (cacheable=0 при нехватке места)
-    LOADING --> READY: cache_entry_finish() (старт TTL)
-    LOADING --> FAILED: cache_entry_fail() (снятие с таблицы)
-    READY --> [*]: TTL истёк или LRU (readers==0)
-    FAILED --> [*]: все читатели отключились (readers==0)
-```
+    [*] --> LOADING: новый запрос
+    LOADING --> LOADING: приходят данные
+    LOADING --> READY: загрузка завершена (старт TTL)
+    LOADING --> FAILED: ошибка / таймаут
+    READY --> [*]: истёк TTL или LRU (нет читателей)
+    FAILED --> [*]: все клиенты ушли
+
 
 * **Устойчивость к обрыву:** отключение клиента от кэшируемого `GET` не останавливает докачку в кэш; для некэшируемой записи уход последнего читателя немедленно прерывает upstream.
 * **Рост и вытеснение (GC):** лимит стартует с `--cache-initial-size`, удваивается до `--cache-max-size`, затем вытесняются старейшие завершённые записи без читателей (`readers == 0 && !loading`).
@@ -137,14 +116,13 @@ stateDiagram-v2
 
 ### Порядок завершения (`SIGINT` / `SIGTERM`)
 
-```mermaid
 flowchart LR
-    A["sigwait → shutdown_pipe"] --> B["close(listen_fd)"]
-    B --> C["client_pool_stop_and_join()"]
-    C --> D["upstream_pool_stop_and_join()"]
-    D --> E["cache_destroy() + join GC"]
-    E --> F["join signal_watcher_thread"]
-```
+    Sig["SIGINT / SIGTERM"] --> M1["main.c<br/>закрыть listen_fd"]
+    M1 --> CP["client_pool.c<br/>остановить воркеры"]
+    CP --> UP["upstream.c<br/>остановить DNS и воркеры"]
+    UP --> K["cache.c<br/>остановить GC, очистить память"]
+    K --> End["main.c<br/>Proxy finished"]
+
 
 Этапы в логе: `Received shutdown signal` → `All connections closed` → `All threads have finished` → `Proxy finished`.
 
