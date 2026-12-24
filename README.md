@@ -27,15 +27,18 @@ make clean      # очистка бинарника и объектных фай
 
 ## Общая схема работы
 
+```mermaid
 flowchart LR
     C["Клиенты"] -->|"TCP"| M["main.c<br/>accept + сигнал остановки"]
     M -->|"очередь (иначе 503)"| CP["client_pool.c<br/>потоки клиентов (poll)"]
     CP -->|"поиск / чтение"| K["cache.c<br/>кэш: 1024 бакета + чанки 64 КБ"]
     CP -->|"промах / без кэша"| UP["upstream.c<br/>DNS + потоки серверов (poll)"]
-    UP <-->|"HTTP/1.0"| S["Серверы"]
+    UP -->|"HTTP/1.0"| S["Серверы"]
+    S -->|"ответ"| UP
     UP -->|"запись ответа"| K
     K -->|"wake_pipe: есть данные"| CP
     GC["cache.c: GC-поток<br/>TTL, рост, LRU"] --- K
+```
 
 
 ### Роли модулей
@@ -55,6 +58,7 @@ flowchart LR
 
 Ключ кэша имеет вид `http://<host_lower>:<port><path?query>` (фрагмент `#...` отбрасывается, query string сохраняется). Кэшируются только ответы `200 OK` на `GET` без заголовка `Range`.
 
+```mermaid
 sequenceDiagram
     participant C as Клиент
     participant CP as client_pool.c
@@ -66,30 +70,33 @@ sequenceDiagram
     CP->>K: найти или создать запись
     alt нет в кэше или истёк TTL
         CP->>UP: загрузить URL
-        UP->>S: DNS → connect → GET HTTP/1.0
-        S-->>UP: статус + заголовки
-        UP->>K: сохранить заголовки (разбудить)
+        UP->>S: DNS, connect, GET HTTP/1.0
+        S-->>UP: статус и заголовки
+        UP->>K: сохранить заголовки и разбудить
     end
     K-->>CP: заголовки готовы
     CP-->>C: заголовки ответа
     loop по мере загрузки
         S-->>UP: порция данных
-        UP->>K: дописать в кэш (разбудить)
+        UP->>K: дописать в кэш и разбудить
         K-->>CP: новые байты
         CP-->>C: отправить сразу
     end
     UP->>K: готово (старт TTL)
+```
 
 
 ### Жизненный цикл записи `CacheEntry`
 
+```mermaid
 stateDiagram-v2
     [*] --> LOADING: новый запрос
     LOADING --> LOADING: приходят данные
     LOADING --> READY: загрузка завершена (старт TTL)
-    LOADING --> FAILED: ошибка / таймаут
+    LOADING --> FAILED: ошибка или таймаут
     READY --> [*]: истёк TTL или LRU (нет читателей)
     FAILED --> [*]: все клиенты ушли
+```
 
 
 * **Устойчивость к обрыву:** отключение клиента от кэшируемого `GET` не останавливает докачку в кэш; для некэшируемой записи уход последнего читателя немедленно прерывает upstream.
@@ -115,13 +122,14 @@ stateDiagram-v2
 `Cache::mutex` и `CacheEntry::mutex` **никогда не захватываются вложенно**, а пробуждение воркеров и освобождение памяти (`destroy_entry`) выполняются вне мьютексов.
 
 ### Порядок завершения (`SIGINT` / `SIGTERM`)
-
+```mermaid
 flowchart LR
     Sig["SIGINT / SIGTERM"] --> M1["main.c<br/>закрыть listen_fd"]
     M1 --> CP["client_pool.c<br/>остановить воркеры"]
     CP --> UP["upstream.c<br/>остановить DNS и воркеры"]
     UP --> K["cache.c<br/>остановить GC, очистить память"]
-    K --> End["main.c<br/>Proxy finished"]
+    K --> Done["main.c<br/>Proxy finished"]
+```
 
 
 Этапы в логе: `Received shutdown signal` → `All connections closed` → `All threads have finished` → `Proxy finished`.
