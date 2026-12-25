@@ -22,7 +22,13 @@ static int parse_int_range(const char *str, int min_v, int max_v, int *out) {
 }
 
 static int parse_size_bytes(const char *str, size_t *out) {
-    if (!str || str[0] == '\0' || str[0] == '-') return -1;
+    if (!str) return -1;
+    while (isspace((unsigned char)*str)) {
+        str++;
+    }
+    if (*str == '\0' || *str == '-' || *str == '+' || !isdigit((unsigned char)*str)) {
+        return -1;
+    }
 
     errno = 0;
     char *end = NULL;
