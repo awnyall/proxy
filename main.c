@@ -17,6 +17,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define ACCEPT_EMFILE_BACKOFF_MS 100
+
 typedef struct {
     sigset_t sigset;
     int notify_fd;
@@ -116,16 +118,37 @@ int main(int argc, char *argv[]) {
                cfg.cache_initial_size, cfg.cache_max_size,
                cfg.cache_ttl_sec, cfg.backlog);
 
+    uint64_t accept_backoff_until_ms = 0;
+
     while (1) {
         struct pollfd pfds[2];
-        pfds[0].fd = listen_fd;
-        pfds[0].events = POLLIN;
-        pfds[0].revents = 0;
+        int poll_timeout = -1;
+
+        if (accept_backoff_until_ms > 0) {
+            uint64_t now = monotonic_ms();
+            if (now < accept_backoff_until_ms) {
+                uint64_t rem = accept_backoff_until_ms - now;
+                poll_timeout = rem > 1000 ? 1000 : (int)rem;
+                pfds[0].fd = -1;
+                pfds[0].events = 0;
+                pfds[0].revents = 0;
+            } else {
+                accept_backoff_until_ms = 0;
+                pfds[0].fd = listen_fd;
+                pfds[0].events = POLLIN;
+                pfds[0].revents = 0;
+            }
+        } else {
+            pfds[0].fd = listen_fd;
+            pfds[0].events = POLLIN;
+            pfds[0].revents = 0;
+        }
+
         pfds[1].fd = shutdown_pipe[0];
         pfds[1].events = POLLIN;
         pfds[1].revents = 0;
 
-        int rc = poll(pfds, 2, -1);
+        int rc = poll(pfds, 2, poll_timeout);
         if (rc < 0) {
             if (errno == EINTR) continue;
             LOG_ERROR(listen_fd, NULL, "Accept poll() failed: %s", strerror(errno));
@@ -139,12 +162,19 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        if (pfds[0].revents & POLLIN) {
+        if (pfds[0].fd >= 0 && (pfds[0].revents & POLLIN)) {
             while (1) {
                 int client_fd = accept(listen_fd, NULL, NULL);
                 if (client_fd < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                     if (errno == EINTR) continue;
+                    if (errno == EMFILE || errno == ENFILE) {
+                        LOG_WARN(listen_fd, NULL,
+                                 "File descriptor limit reached (%s), pausing accept() for %d ms",
+                                 strerror(errno), ACCEPT_EMFILE_BACKOFF_MS);
+                        accept_backoff_until_ms = monotonic_ms() + ACCEPT_EMFILE_BACKOFF_MS;
+                        break;
+                    }
                     LOG_ERROR(listen_fd, NULL, "accept() failed: %s", strerror(errno));
                     break;
                 }
