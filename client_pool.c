@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -111,21 +112,58 @@ static void free_session(ClientSession *s) {
     free(s);
 }
 
+static int ensure_pfds_capacity(ClientWorker *w, size_t need_pfds) {
+    if (need_pfds <= w->pfds_cap) return 0;
+    size_t new_cap = w->pfds_cap == 0 ? 32 : w->pfds_cap;
+    while (new_cap < need_pfds) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = need_pfds;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap > SIZE_MAX / sizeof(struct pollfd)) return -1;
+    struct pollfd *np = realloc(w->pfds, new_cap * sizeof(struct pollfd));
+    if (!np) return -1;
+    w->pfds = np;
+    w->pfds_cap = new_cap;
+    return 0;
+}
+
 static void remove_session_at(ClientWorker *w, size_t idx) {
     free_session(w->sessions[idx]);
-    w->sessions[idx] = w->sessions[w->session_count - 1];
+    size_t last = w->session_count - 1;
+    if (idx != last) {
+        w->sessions[idx] = w->sessions[last];
+        if (idx + 1 < w->pfds_cap && last + 1 < w->pfds_cap) {
+            w->pfds[idx + 1] = w->pfds[last + 1];
+        }
+    }
+    if (last + 1 < w->pfds_cap) {
+        w->pfds[last + 1].fd = -1;
+        w->pfds[last + 1].events = 0;
+        w->pfds[last + 1].revents = 0;
+    }
     w->session_count--;
 }
 
 static int add_session(ClientWorker *w, ClientSession *s) {
+    if (ensure_pfds_capacity(w, w->session_count + 2) != 0) {
+        return -1;
+    }
     if (w->session_count == w->session_cap) {
         size_t new_cap = w->session_cap == 0 ? 16 : w->session_cap * 2;
+        if (new_cap > SIZE_MAX / sizeof(ClientSession *)) return -1;
         ClientSession **ns = realloc(w->sessions, new_cap * sizeof(ClientSession *));
         if (!ns) return -1;
         w->sessions = ns;
         w->session_cap = new_cap;
     }
-    w->sessions[w->session_count++] = s;
+    w->sessions[w->session_count] = s;
+    w->pfds[w->session_count + 1].fd = -1;
+    w->pfds[w->session_count + 1].events = 0;
+    w->pfds[w->session_count + 1].revents = 0;
+    w->session_count++;
     return 0;
 }
 
@@ -347,21 +385,17 @@ static void *client_worker_main(void *arg) {
         pthread_mutex_unlock(&w->wake_mutex);
         if (stopping) break;
 
-        size_t need_pfds = w->session_count + 1;
-        if (need_pfds > w->pfds_cap) {
-            size_t new_cap = need_pfds < 32 ? 32 : need_pfds * 2;
-            struct pollfd *np = realloc(w->pfds, new_cap * sizeof(struct pollfd));
-            if (np) {
-                w->pfds = np;
-                w->pfds_cap = new_cap;
-            }
+        size_t polled_sessions = w->session_count;
+        if (ensure_pfds_capacity(w, polled_sessions + 1) != 0) {
+            LOG_ERROR(-1, NULL, "Failed to grow client pollfd array, capping poll count");
+            polled_sessions = w->pfds_cap > 0 ? w->pfds_cap - 1 : 0;
         }
 
         w->pfds[0].fd = w->wake_pipe[0];
         w->pfds[0].events = POLLIN;
         w->pfds[0].revents = 0;
 
-        for (size_t i = 0; i < w->session_count; i++) {
+        for (size_t i = 0; i < polled_sessions; i++) {
             ClientSession *s = w->sessions[i];
             w->pfds[i + 1].fd = s->fd;
             w->pfds[i + 1].revents = 0;
@@ -374,7 +408,7 @@ static void *client_worker_main(void *arg) {
             }
         }
 
-        int rc = poll(w->pfds, (nfds_t)(w->session_count + 1), -1);
+        int rc = poll(w->pfds, (nfds_t)(polled_sessions + 1), -1);
         if (rc < 0) {
             if (errno == EINTR) continue;
             LOG_ERROR(-1, NULL, "ClientWorker poll() failed: %s", strerror(errno));
