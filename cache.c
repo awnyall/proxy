@@ -35,6 +35,7 @@ struct CacheEntry {
     int loading;
     int ready;
     int readers;
+    int pending_cursors;
     int cacheable_meta;
     int upstream_worker_id_meta;
     size_t accounted_bytes;
@@ -46,6 +47,7 @@ struct CacheEntry {
     CacheState state;
     int headers_ready;
     int cacheable;
+    int can_reclaim;
     int error_status;
     char error_reason[64];
     char error_body[256];
@@ -183,7 +185,7 @@ static void cursor_unlink_locked(CacheEntry *entry, CacheReaderCursor *cursor) {
 }
 
 static int reclaim_uncacheable_chunks_locked(CacheEntry *entry) {
-    if (entry->cacheable) return -1;
+    if (entry->cacheable || !entry->can_reclaim) return -1;
 
     size_t min_offset = entry->total_bytes;
     if (entry->cursor_head) {
@@ -506,6 +508,7 @@ CacheEntry *cache_get_or_create(Cache *cache, const char *url,
 
     if (existing) {
         existing->readers++;
+        existing->pending_cursors++;
         existing->last_used = ++cache->global_tick;
         *is_owner = 0;
         *is_complete_hit = existing->ready;
@@ -515,6 +518,24 @@ CacheEntry *cache_get_or_create(Cache *cache, const char *url,
         pthread_mutex_lock(&result->mutex);
         cursor_link_locked(result, cursor);
         pthread_mutex_unlock(&result->mutex);
+
+        int ready_to_reclaim = 0;
+        pthread_mutex_lock(&cache->mutex);
+        result->pending_cursors--;
+        if (!result->in_table && result->pending_cursors == 0) {
+            ready_to_reclaim = 1;
+        }
+        pthread_mutex_unlock(&cache->mutex);
+
+        if (ready_to_reclaim) {
+            pthread_mutex_lock(&result->mutex);
+            result->can_reclaim = 1;
+            int wake_up_id = reclaim_uncacheable_chunks_locked(result);
+            pthread_mutex_unlock(&result->mutex);
+            if (wake_up_id >= 0) {
+                wake_upstream_worker(cache, wake_up_id);
+            }
+        }
         return result;
     }
 
@@ -524,6 +545,8 @@ CacheEntry *cache_get_or_create(Cache *cache, const char *url,
         if (expired_to_free) destroy_entry(expired_to_free);
         return NULL;
     }
+
+    cursor_link_locked(created, cursor);
 
     created->in_table = 1;
     created->last_used = ++cache->global_tick;
@@ -539,10 +562,6 @@ CacheEntry *cache_get_or_create(Cache *cache, const char *url,
         destroy_entry(expired_to_free);
     }
 
-    pthread_mutex_lock(&created->mutex);
-    cursor_link_locked(created, cursor);
-    pthread_mutex_unlock(&created->mutex);
-
     return created;
 }
 
@@ -552,9 +571,8 @@ CacheEntry *cache_create_private(Cache *cache, const char *url,
     CacheEntry *created = alloc_entry(cache, url, h, 0);
     if (!created) return NULL;
 
-    pthread_mutex_lock(&created->mutex);
+    created->can_reclaim = 1;
     cursor_link_locked(created, cursor);
-    pthread_mutex_unlock(&created->mutex);
 
     return created;
 }
@@ -617,6 +635,7 @@ int cache_entry_configure_response(CacheEntry *entry,
                                    size_t hdr_len) {
     Cache *cache = entry->owner_cache;
     int final_cacheable = allow_cache;
+    int no_pending = 0;
 
     if (final_cacheable) {
         if (hdr_len > cache->max_size) {
@@ -647,6 +666,7 @@ int cache_entry_configure_response(CacheEntry *entry,
     if (!final_cacheable) {
         unlink_entry_locked(cache, entry);
         entry->cacheable_meta = 0;
+        no_pending = (entry->pending_cursors == 0);
     } else if (entry->in_table) {
         entry->accounted_bytes += hdr_len;
         cache->used_bytes += hdr_len;
@@ -661,6 +681,9 @@ int cache_entry_configure_response(CacheEntry *entry,
 
     pthread_mutex_lock(&entry->mutex);
     entry->cacheable = final_cacheable;
+    if (!final_cacheable && no_pending) {
+        entry->can_reclaim = 1;
+    }
     append_rc = append_data_locked(entry, hdr_data, hdr_len);
     if (append_rc == 0) {
         entry->headers_ready = 1;
@@ -684,6 +707,7 @@ int cache_entry_append(CacheEntry *entry, const char *data, size_t len,
 
     Cache *cache = entry->owner_cache;
     int dropped_from_cache = 0;
+    int no_pending = 0;
 
     pthread_mutex_lock(&cache->mutex);
     if (entry->in_table) {
@@ -691,6 +715,7 @@ int cache_entry_append(CacheEntry *entry, const char *data, size_t len,
             unlink_entry_locked(cache, entry);
             entry->cacheable_meta = 0;
             dropped_from_cache = 1;
+            no_pending = (entry->pending_cursors == 0);
         } else {
             entry->accounted_bytes += len;
             cache->used_bytes += len;
@@ -705,10 +730,16 @@ int cache_entry_append(CacheEntry *entry, const char *data, size_t len,
     pthread_mutex_lock(&entry->mutex);
     if (dropped_from_cache) {
         entry->cacheable = 0;
+        if (no_pending) {
+            entry->can_reclaim = 1;
+        }
     }
     if (append_data_locked(entry, data, len) != 0) {
         pthread_mutex_unlock(&entry->mutex);
         return -1;
+    }
+    if (!entry->cacheable) {
+        (void)reclaim_uncacheable_chunks_locked(entry);
     }
     if (!entry->cacheable && entry->buffered_bytes >= CACHE_UNCACHEABLE_HIGH_WATER) {
         entry->upstream_paused = 1;
@@ -861,6 +892,18 @@ CacheReadStatus cache_entry_peek(CacheEntry *entry,
         }
         cursor->cur_chunk = ch;
         cursor->cur_chunk_offset = ch_off;
+
+        if (!ch || cursor->offset < ch_off) {
+            if (out_err_status) *out_err_status = 502;
+            if (out_err_reason && reason_cap > 0) {
+                snprintf(out_err_reason, reason_cap, "Bad Gateway");
+            }
+            if (out_err_body && body_cap > 0) {
+                snprintf(out_err_body, body_cap, "502 Bad Gateway: stream buffer underflow\n");
+            }
+            pthread_mutex_unlock(&entry->mutex);
+            return CACHE_READ_ERROR;
+        }
 
         size_t copied = 0;
         size_t cur_pos = cursor->offset;
