@@ -11,6 +11,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,7 @@
 
 #define MAX_RESOLVED_ADDRS 8
 #define DNS_QUEUE_CAPACITY 512
+#define MAX_INTERIM_RESPONSES 16
 
 typedef struct UpstreamTask {
     CacheEntry *entry;
@@ -59,6 +61,7 @@ typedef struct {
 
     char *hdr_buf;
     size_t hdr_read;
+    int interim_count;
 
     HttpResponseMeta meta;
     ChunkedDecoder chunk_dec;
@@ -323,21 +326,58 @@ static int start_connect_next(UpstreamConn *c) {
     return -1;
 }
 
+static int ensure_pfds_capacity(ServerWorker *w, size_t need_pfds) {
+    if (need_pfds <= w->pfds_cap) return 0;
+    size_t new_cap = w->pfds_cap == 0 ? 32 : w->pfds_cap;
+    while (new_cap < need_pfds) {
+        if (new_cap > SIZE_MAX / 2) {
+            new_cap = need_pfds;
+            break;
+        }
+        new_cap *= 2;
+    }
+    if (new_cap > SIZE_MAX / sizeof(struct pollfd)) return -1;
+    struct pollfd *np = realloc(w->pfds, new_cap * sizeof(struct pollfd));
+    if (!np) return -1;
+    w->pfds = np;
+    w->pfds_cap = new_cap;
+    return 0;
+}
+
 static void remove_conn_at(ServerWorker *w, size_t idx) {
     free_conn(w->conns[idx]);
-    w->conns[idx] = w->conns[w->conn_count - 1];
+    size_t last = w->conn_count - 1;
+    if (idx != last) {
+        w->conns[idx] = w->conns[last];
+        if (idx + 1 < w->pfds_cap && last + 1 < w->pfds_cap) {
+            w->pfds[idx + 1] = w->pfds[last + 1];
+        }
+    }
+    if (last + 1 < w->pfds_cap) {
+        w->pfds[last + 1].fd = -1;
+        w->pfds[last + 1].events = 0;
+        w->pfds[last + 1].revents = 0;
+    }
     w->conn_count--;
 }
 
 static int add_conn(ServerWorker *w, UpstreamConn *c) {
+    if (ensure_pfds_capacity(w, w->conn_count + 2) != 0) {
+        return -1;
+    }
     if (w->conn_count == w->conn_cap) {
         size_t new_cap = w->conn_cap == 0 ? 16 : w->conn_cap * 2;
+        if (new_cap > SIZE_MAX / sizeof(UpstreamConn *)) return -1;
         UpstreamConn **nc = realloc(w->conns, new_cap * sizeof(UpstreamConn *));
         if (!nc) return -1;
         w->conns = nc;
         w->conn_cap = new_cap;
     }
-    w->conns[w->conn_count++] = c;
+    w->conns[w->conn_count] = c;
+    w->pfds[w->conn_count + 1].fd = -1;
+    w->pfds[w->conn_count + 1].events = 0;
+    w->pfds[w->conn_count + 1].revents = 0;
+    w->conn_count++;
     return 0;
 }
 
@@ -463,14 +503,10 @@ static void *server_worker_main(void *arg) {
         pthread_mutex_unlock(&w->inbox_mutex);
         if (stopping) break;
 
-        size_t need_pfds = w->conn_count + 1;
-        if (need_pfds > w->pfds_cap) {
-            size_t new_cap = need_pfds < 32 ? 32 : need_pfds * 2;
-            struct pollfd *np = realloc(w->pfds, new_cap * sizeof(struct pollfd));
-            if (np) {
-                w->pfds = np;
-                w->pfds_cap = new_cap;
-            }
+        size_t polled_conns = w->conn_count;
+        if (ensure_pfds_capacity(w, polled_conns + 1) != 0) {
+            LOG_ERROR(-1, NULL, "Failed to grow upstream pollfd array, capping poll count");
+            polled_conns = w->pfds_cap > 0 ? w->pfds_cap - 1 : 0;
         }
 
         w->pfds[0].fd = w->wake_pipe[0];
@@ -480,7 +516,7 @@ static void *server_worker_main(void *arg) {
         uint64_t now = monotonic_ms();
         int timeout_ms = -1;
 
-        for (size_t i = 0; i < w->conn_count; i++) {
+        for (size_t i = 0; i < polled_conns; i++) {
             UpstreamConn *c = w->conns[i];
             w->pfds[i + 1].fd = c->fd;
             w->pfds[i + 1].revents = 0;
@@ -502,7 +538,7 @@ static void *server_worker_main(void *arg) {
             }
         }
 
-        int rc = poll(w->pfds, (nfds_t)(w->conn_count + 1), timeout_ms);
+        int rc = poll(w->pfds, (nfds_t)(polled_conns + 1), timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
             LOG_ERROR(-1, NULL, "ServerWorker poll() failed: %s", strerror(errno));
@@ -617,8 +653,11 @@ static void *server_worker_main(void *arg) {
                 if (n > 0) {
                     c->hdr_read += (size_t)n;
                     c->last_activity_ms = now;
-                    size_t hdr_end = http_find_header_end(c->hdr_buf, c->hdr_read);
-                    if (hdr_end > 0) {
+
+                    int conn_removed = 0;
+                    size_t hdr_end = 0;
+                    while (c->state == UP_STATE_READING_HDR &&
+                           (hdr_end = http_find_header_end(c->hdr_buf, c->hdr_read)) > 0) {
                         size_t norm_len = 0;
                         if (http_parse_and_build_response(c->hdr_buf, hdr_end,
                                                           &c->meta,
@@ -630,6 +669,31 @@ static void *server_worker_main(void *arg) {
                             cache_entry_fail(c->entry, 502, "Bad Gateway",
                                              "502 Bad Gateway: invalid HTTP response from target server\n");
                             remove_conn_at(w, i);
+                            conn_removed = 1;
+                            break;
+                        }
+
+                        if (c->meta.status_code >= 100 && c->meta.status_code < 200) {
+                            if (c->meta.status_code == 101 ||
+                                ++c->interim_count > MAX_INTERIM_RESPONSES) {
+                                LOG_ERROR(c->fd, cache_entry_url(c->entry),
+                                          "Unsupported or excessive 1xx response (%d)",
+                                          c->meta.status_code);
+                                cache_entry_fail(c->entry, 502, "Bad Gateway",
+                                                 "502 Bad Gateway: unsupported 1xx response from upstream\n");
+                                remove_conn_at(w, i);
+                                conn_removed = 1;
+                                break;
+                            }
+                            LOG_DEBUG(c->fd, cache_entry_url(c->entry),
+                                      "Skipping interim %d response from upstream",
+                                      c->meta.status_code);
+                            size_t rem = c->hdr_read - hdr_end;
+                            if (rem > 0) {
+                                memmove(c->hdr_buf, c->hdr_buf + hdr_end, rem);
+                            }
+                            c->hdr_read = rem;
+                            memset(&c->meta, 0, sizeof(c->meta));
                             continue;
                         }
 
@@ -650,7 +714,8 @@ static void *server_worker_main(void *arg) {
                             cache_entry_fail(c->entry, 500, "Internal Server Error",
                                              "500 Internal Server Error: out of memory\n");
                             remove_conn_at(w, i);
-                            continue;
+                            conn_removed = 1;
+                            break;
                         }
 
                         if (c->meta.is_chunked) {
@@ -662,7 +727,8 @@ static void *server_worker_main(void *arg) {
                                      "Upstream finished (status=%d, bytes=0)", c->meta.status_code);
                             cache_entry_finish(c->entry);
                             remove_conn_at(w, i);
-                            continue;
+                            conn_removed = 1;
+                            break;
                         }
 
                         size_t extra = c->hdr_read - hdr_end;
@@ -676,7 +742,8 @@ static void *server_worker_main(void *arg) {
 
                         if (body_rc < 0) {
                             remove_conn_at(w, i);
-                            continue;
+                            conn_removed = 1;
+                            break;
                         }
                         if (body_rc == 1) {
                             LOG_INFO(c->fd, cache_entry_url(c->entry),
@@ -684,11 +751,18 @@ static void *server_worker_main(void *arg) {
                                      c->meta.status_code, c->body_received);
                             cache_entry_finish(c->entry);
                             remove_conn_at(w, i);
-                            continue;
+                            conn_removed = 1;
+                            break;
                         }
 
                         c->state = UP_STATE_READING_BODY;
-                    } else if (c->hdr_read >= MAX_RESP_HDR_SIZE) {
+                        break;
+                    }
+
+                    if (conn_removed) {
+                        continue;
+                    }
+                    if (c->state == UP_STATE_READING_HDR && c->hdr_read >= MAX_RESP_HDR_SIZE) {
                         LOG_ERROR(c->fd, cache_entry_url(c->entry),
                                   "Upstream response headers exceed maximum size");
                         cache_entry_fail(c->entry, 502, "Bad Gateway",
